@@ -16,6 +16,8 @@ from src.top_scorers_report import (
     parse_nfl_schedule_games,
     parse_live_scoring_points,
     parse_player_week_scores,
+    parse_weekly_results_points,
+    player_scores_ready_for_slate,
     player_team_from_label,
     scores_for_slate,
     scoring_week_key,
@@ -260,3 +262,134 @@ def test_week_scores_from_exports_fills_sunday_from_live_scoring() -> None:
     early = scores_for_slate(merged, games, "early_sun")
     assert [row.player_id for row in early] == ["9"]
     assert early[0].points == 27.4
+
+
+def test_week_scores_include_bye_franchise_and_free_agent() -> None:
+    games = [
+        NflGame(
+            slate_id="tnf",
+            kickoff=datetime(2026, 12, 17, 20, 15, tzinfo=ET),
+            is_final=True,
+            team_ids=("SFO", "LAC"),
+        )
+    ]
+    players = {
+        "1": "Samuel, Deebo SFO WR",
+        "2": "McCaffrey, Christian SFO RB",
+        "3": "Kittle, George SFO TE",
+        "4": "Barton, Lander LAC LB",
+    }
+    player_scores = {
+        "playerScores": {
+            "playerScore": [
+                {"id": "1", "score": "9.5"},
+                {"id": "4", "score": "2.5"},
+            ]
+        }
+    }
+    live = {
+        "liveScoring": {
+            "matchup": [
+                {
+                    "franchise": [
+                        {
+                            "players": {
+                                "player": [
+                                    {"id": "1", "score": "9.5"},
+                                    {"id": "2", "score": "28.2"},
+                                ]
+                            }
+                        }
+                    ]
+                }
+            ]
+        }
+    }
+    weekly_results = {
+        "weeklyResults": {
+            "matchup": [
+                {
+                    "franchise": [
+                        {
+                            "id": "0001",
+                            "player": [{"id": "1", "score": "9.5"}],
+                        }
+                    ]
+                }
+            ],
+            "franchise": [
+                {
+                    "id": "0002",
+                    "player": [{"id": "3", "score": "15.8"}],
+                }
+            ],
+        }
+    }
+    assert parse_weekly_results_points(weekly_results)["3"] == 15.8
+    merged = week_scores_from_exports(
+        player_scores, live, players, weekly_results
+    )
+    tnf = scores_for_slate(merged, games, "tnf")
+    assert {row.player_id for row in tnf} == {"1", "2", "3", "4"}
+    ranked = top_scorers_by_position(tnf)
+    assert [row.player_id for row in ranked["RB"]] == ["2"]
+    assert [row.player_id for row in ranked["TE"]] == ["3"]
+    assert [row.player_id for row in ranked["LB"]] == ["4"]
+
+
+def test_player_scores_ready_waits_for_league_wide_export() -> None:
+    games = [
+        NflGame(
+            slate_id="early_sun",
+            kickoff=datetime(2026, 9, 13, 13, 0, tzinfo=ET),
+            is_final=True,
+            team_ids=("BAL", "IND"),
+        )
+    ]
+    players = {
+        "1": "Jackson, Lamar BAL QB",
+        "2": "Taylor, Jonathan IND RB",
+        "3": "Flowers, Zay BAL WR",
+    }
+    live = {
+        "liveScoring": {
+            "matchup": [
+                {
+                    "franchise": [
+                        {
+                            "players": {
+                                "player": [
+                                    {"id": "1", "score": "27.4"},
+                                    {"id": "2", "score": "18.1"},
+                                ]
+                            }
+                        }
+                    ]
+                }
+            ]
+        }
+    }
+    incomplete_scores = {
+        "playerScores": {"playerScore": [{"id": "1", "score": "27.4"}]}
+    }
+    complete_scores = {
+        "playerScores": {
+            "playerScore": [
+                {"id": "1", "score": "27.4"},
+                {"id": "2", "score": "18.1"},
+                {"id": "3", "score": "11.2"},
+            ]
+        }
+    }
+    assert (
+        player_scores_ready_for_slate(
+            incomplete_scores, live, games, "early_sun", players
+        )
+        is False
+    )
+    assert (
+        player_scores_ready_for_slate(
+            complete_scores, live, games, "early_sun", players
+        )
+        is True
+    )

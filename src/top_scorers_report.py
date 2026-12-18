@@ -247,6 +247,18 @@ def parse_player_week_scores(
     return out
 
 
+def _merge_player_points(
+    points: dict[str, float],
+    player_id: str,
+    value: float | None,
+) -> None:
+    if not player_id or value is None:
+        return
+    prior = points.get(player_id)
+    if prior is None or value > prior:
+        points[player_id] = value
+
+
 def parse_live_scoring_points(live_json: dict[str, Any]) -> dict[str, float]:
     """player_id -> actual week points from TYPE=liveScoring (DETAILS=1)."""
     block = live_json.get("liveScoring") or live_json
@@ -254,73 +266,102 @@ def parse_live_scoring_points(live_json: dict[str, Any]) -> dict[str, float]:
 
     def _absorb(player_rows: list[dict[str, Any]]) -> None:
         for row in player_rows:
-            player_id = str(row.get("id") or "").strip()
-            value = _as_float(row.get("score") or row.get("points"))
-            if not player_id or value is None:
-                continue
-            prior = points.get(player_id)
-            if prior is None or value > prior:
-                points[player_id] = value
+            _merge_player_points(
+                points,
+                str(row.get("id") or "").strip(),
+                _as_float(row.get("score") or row.get("points")),
+            )
 
     matchups = _as_rows(block.get("matchup"))
+    franchises: list[dict[str, Any]] = []
     if matchups:
         for matchup in matchups:
-            for franchise in _as_rows(matchup.get("franchise")):
-                players_block = franchise.get("players") or {}
-                _absorb(
-                    _as_rows(
-                        players_block.get("player")
-                        if isinstance(players_block, dict)
-                        else players_block
-                    )
-                )
-    else:
-        for franchise in _as_rows(block.get("franchise")):
-            players_block = franchise.get("players") or {}
-            _absorb(
-                _as_rows(
-                    players_block.get("player")
-                    if isinstance(players_block, dict)
-                    else players_block
-                )
+            franchises.extend(_as_rows(matchup.get("franchise")))
+    franchises.extend(_as_rows(block.get("franchise")))
+    for franchise in franchises:
+        players_block = franchise.get("players") or {}
+        _absorb(
+            _as_rows(
+                players_block.get("player")
+                if isinstance(players_block, dict)
+                else players_block
+            )
+        )
+    return points
+
+
+def parse_weekly_results_points(weekly_json: dict[str, Any]) -> dict[str, float]:
+    """
+    player_id -> week points from TYPE=weeklyResults.
+
+    Matchup franchises are competing that week. Bye and eliminated franchises
+    are listed on the top-level franchise array, which liveScoring omits.
+    """
+    block = weekly_json.get("weeklyResults") or weekly_json
+    points: dict[str, float] = {}
+    franchises: list[dict[str, Any]] = []
+    for matchup in _as_rows(block.get("matchup")):
+        franchises.extend(_as_rows(matchup.get("franchise")))
+    franchises.extend(_as_rows(block.get("franchise")))
+    for franchise in franchises:
+        for row in _as_rows(franchise.get("player")):
+            _merge_player_points(
+                points,
+                str(row.get("id") or "").strip(),
+                _as_float(row.get("score") or row.get("points")),
             )
     return points
+
+
+def _upsert_week_score(
+    merged: dict[str, PlayerWeekScore],
+    player_id: str,
+    points: float,
+    players_map: dict[str, str],
+) -> None:
+    if points <= 0:
+        return
+    existing = merged.get(player_id)
+    if existing is not None and existing.points >= points:
+        return
+    label = players_map.get(player_id) or (
+        existing.label if existing is not None else f"Player {player_id}"
+    )
+    position = player_position_from_label(label)
+    if not position:
+        return
+    merged[player_id] = PlayerWeekScore(
+        player_id=player_id,
+        position=position,
+        label=label,
+        points=points,
+        nfl_team=player_team_from_label(label),
+    )
 
 
 def week_scores_from_exports(
     scores_json: dict[str, Any],
     live_json: dict[str, Any],
     players_map: dict[str, str],
+    weekly_results_json: dict[str, Any] | None = None,
 ) -> list[PlayerWeekScore]:
     """
-    Combine playerScores with liveScoring.
+    Combine league-wide playerScores with weeklyResults and liveScoring.
 
-    MFL playerScores often omits Sunday players for hours after games are final;
-    liveScoring already has those rostered-player totals.
+    playerScores includes rostered players and free agents. weeklyResults adds
+    bye / eliminated franchise rosters that liveScoring leaves out. liveScoring
+    fills competing-roster players while the other exports catch up.
     """
     merged: dict[str, PlayerWeekScore] = {
         row.player_id: row
         for row in parse_player_week_scores(scores_json, players_map)
     }
+    for player_id, points in parse_weekly_results_points(
+        weekly_results_json or {}
+    ).items():
+        _upsert_week_score(merged, player_id, points, players_map)
     for player_id, points in parse_live_scoring_points(live_json).items():
-        if points <= 0:
-            continue
-        existing = merged.get(player_id)
-        if existing is not None and existing.points >= points:
-            continue
-        label = players_map.get(player_id) or (
-            existing.label if existing is not None else f"Player {player_id}"
-        )
-        position = player_position_from_label(label)
-        if not position:
-            continue
-        merged[player_id] = PlayerWeekScore(
-            player_id=player_id,
-            position=position,
-            label=label,
-            points=points,
-            nfl_team=player_team_from_label(label),
-        )
+        _upsert_week_score(merged, player_id, points, players_map)
     return list(merged.values())
 
 
@@ -333,6 +374,16 @@ def slate_is_final(games: list[NflGame], slate_id: str) -> bool:
     return bool(slate_games) and all(game.is_final for game in slate_games)
 
 
+def nfl_teams_for_slate(games: list[NflGame], slate_id: str) -> set[str]:
+    if slate_id == "cumulative":
+        relevant = [game for game in games if game.is_final]
+    else:
+        relevant = [
+            game for game in games_for_slate(games, slate_id) if game.is_final
+        ]
+    return {team_id for game in relevant for team_id in game.team_ids}
+
+
 def scores_for_slate(
     scores: list[PlayerWeekScore],
     games: list[NflGame],
@@ -340,13 +391,39 @@ def scores_for_slate(
 ) -> list[PlayerWeekScore]:
     if slate_id == "cumulative":
         return list(scores)
-    teams = {
-        team_id
-        for game in games_for_slate(games, slate_id)
-        if game.is_final
-        for team_id in game.team_ids
-    }
+    teams = nfl_teams_for_slate(games, slate_id)
     return [row for row in scores if row.nfl_team in teams]
+
+
+def player_scores_ready_for_slate(
+    scores_json: dict[str, Any],
+    live_json: dict[str, Any],
+    games: list[NflGame],
+    slate_id: str,
+    players_map: dict[str, str],
+) -> bool:
+    """
+    True when league-wide playerScores can rank this slate.
+
+    liveScoring only includes franchises competing that week, so a slate must
+    not post from that feed alone while playerScores is still missing bye,
+    eliminated, or free-agent players.
+    """
+    player_score_rows = parse_player_week_scores(scores_json, players_map)
+    slate_rows = scores_for_slate(player_score_rows, games, slate_id)
+    needed_teams = nfl_teams_for_slate(games, slate_id)
+    if needed_teams and not needed_teams <= {row.nfl_team for row in slate_rows}:
+        return False
+    scored_ids = {row.player_id for row in slate_rows}
+    for player_id, points in parse_live_scoring_points(live_json).items():
+        if points <= 0:
+            continue
+        team = player_team_from_label(players_map.get(player_id) or "")
+        if needed_teams and team not in needed_teams:
+            continue
+        if player_id not in scored_ids:
+            return False
+    return bool(slate_rows)
 
 
 def top_scorers_by_position(

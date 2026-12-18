@@ -72,6 +72,7 @@ from src.top_scorers_report import (
     nfl_week_from_schedule,
     parse_live_scoring_points,
     parse_nfl_schedule_games,
+    player_scores_ready_for_slate,
     week_scores_from_exports,
     scores_for_slate,
     scoring_week_key,
@@ -384,6 +385,9 @@ async def _async_main() -> int:
     announce_trade_bait = env_bool("MFL_ANNOUNCE_TRADE_BAIT", True)
     announce_draft_picks = env_bool("MFL_ANNOUNCE_DRAFT_PICKS", True)
     weekly_reports_enabled = env_bool("MFL_WEEKLY_REPORTS_ENABLED", True)
+    weekly_reports_include_top_traders = env_bool(
+        "MFL_WEEKLY_REPORTS_INCLUDE_TOP_TRADERS", False
+    )
     weekly_reports_include_draft_picks = env_bool(
         "MFL_WEEKLY_REPORTS_INCLUDE_DRAFT_PICKS", True
     )
@@ -480,30 +484,33 @@ async def _async_main() -> int:
                 if weekly_state_changed:
                     updated_reports_state = True
                 if should_post_weekly:
-                    lookback_days = current_season_lookback_days(season_year)
-                    transactions = await mfl.fetch_transactions_trade_days(lookback_days)
-                    await mfl.sleep_between_exports()
                     league_json = await mfl.fetch_league()
                     franchise_names = franchise_names_from_league(league_json)
-                    top_traders_text = format_top_traders_text(
-                        top_trader_counts(transactions, dedupe_by_trade=True),
-                        franchise_names,
-                        title="Top Traders This Year",
-                        week_of_label=now_et.date().isoformat(),
-                        disclaimer=(
-                            "Disclaimer: this includes some test trades from early in the year."
-                        ),
-                        top_n=0,
-                    )
-                    top_description = (
-                        top_traders_text.split("\n\n", 1)[1]
-                        if "\n\n" in top_traders_text
-                        else top_traders_text
-                    )
-                    top_description = f"{as_of_line}\n\n{top_description}"
-                    weekly_report_payloads.append(
-                        ("Top Traders This Year", top_description, 15844367)
-                    )
+                    if weekly_reports_include_top_traders:
+                        lookback_days = current_season_lookback_days(season_year)
+                        await mfl.sleep_between_exports()
+                        transactions = await mfl.fetch_transactions_trade_days(
+                            lookback_days
+                        )
+                        top_traders_text = format_top_traders_text(
+                            top_trader_counts(transactions, dedupe_by_trade=True),
+                            franchise_names,
+                            title="Top Traders This Year",
+                            week_of_label=now_et.date().isoformat(),
+                            disclaimer=(
+                                "Disclaimer: this includes some test trades from early in the year."
+                            ),
+                            top_n=0,
+                        )
+                        top_description = (
+                            top_traders_text.split("\n\n", 1)[1]
+                            if "\n\n" in top_traders_text
+                            else top_traders_text
+                        )
+                        top_description = f"{as_of_line}\n\n{top_description}"
+                        weekly_report_payloads.append(
+                            ("Top Traders This Year", top_description, 15844367)
+                        )
 
                     if weekly_reports_include_draft_picks:
                         await mfl.sleep_between_exports()
@@ -792,9 +799,16 @@ async def _async_main() -> int:
                     await mfl.sleep_between_exports()
                     live_json = await mfl.fetch_live_scoring(week=week or None)
                     await mfl.sleep_between_exports()
+                    weekly_results_json = await mfl.fetch_weekly_results(
+                        week=week or None
+                    )
+                    await mfl.sleep_between_exports()
                     players_map = await mfl.get_players_map()
                     scores = week_scores_from_exports(
-                        scores_json, live_json, players_map
+                        scores_json,
+                        live_json,
+                        players_map,
+                        weekly_results_json,
                     )
                     as_of_line = f"As of {_as_of_label_et(now_scorers)}"
                     changed = False
@@ -806,6 +820,14 @@ async def _async_main() -> int:
                             changed = True
                             continue
                         if not should_build_slate_report(slate_id, games):
+                            continue
+                        if not player_scores_ready_for_slate(
+                            scores_json,
+                            live_json,
+                            games,
+                            slate_id,
+                            players_map,
+                        ):
                             continue
                         ranked = top_scorers_by_position(
                             scores_for_slate(scores, games, slate_id)
